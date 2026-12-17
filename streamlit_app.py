@@ -22,6 +22,8 @@ SECTIONS = [
      "Paste your own numbers and get the test, the p-value and every intermediate step."),
     ("pages/4_📏_Metrics_and_validation.py", "📏", "Metrics & validation",
      "Play with a confusion matrix, ROC curves, cross-validation folds and the bootstrap."),
+    ("pages/5_🧩_Ensembles.py", "🧩", "Ensembles",
+     "Stack, vote and bag several models — and see when the combination beats each one."),
 ]
 cols = st.columns(2)
 for i, (page, icon, title, blurb) in enumerate(SECTIONS):

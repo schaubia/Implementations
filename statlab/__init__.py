@@ -11,11 +11,12 @@ statlab.metrics      confusion matrix, precision/recall/F1, ROC-AUC, ...
 statlab.validation   train_test_split, KFold, StratifiedKFold, cross_val_score
 statlab.models       Perceptron, Linear/Logistic regression, kNN, Naive Bayes, Decision trees,
                      AdaBoost, Gradient boosting
+statlab.ensemble     Stacking, Voting and Bagging — combine any statlab models
 statlab.imbalance    Random over/under sampling, SMOTE, Borderline-SMOTE, ADASYN,
                      Tomek links, Edited Nearest Neighbours, NearMiss
 statlab.stats        t-tests, chi-square, ANOVA, Mann-Whitney, CIs, effect sizes
 """
-from . import metrics, validation, models, imbalance, stats
+from . import metrics, validation, models, ensemble, imbalance, stats
 
-__all__ = ["metrics", "validation", "models", "imbalance", "stats"]
+__all__ = ["metrics", "validation", "models", "ensemble", "imbalance", "stats"]
 __version__ = "0.1.0"
