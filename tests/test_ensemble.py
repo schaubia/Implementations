@@ -194,3 +194,141 @@ def test_ensembles_work_inside_cross_val_score():
     assert len(s) == 4 and s.mean() > 0.8
     vote = E.VotingClassifier([("nb", ML.GaussianNB()), ("knn", ML.KNeighborsClassifier())], "soft")
     assert V.cross_val_score(vote, X, y, cv=4).mean() > 0.8
+
+
+# ---------------------------------------------------------------- random forests
+def _forest_data():
+    X, y = make_classification(600, 9, n_informative=5, random_state=0)
+    return X[:400], X[400:], y[:400], y[400:]
+
+
+def test_random_tree_without_randomness_is_the_plain_tree():
+    X, y = load_iris(return_X_y=True)
+    a = E._RandomTree(max_features=None, random_state=0).fit(X, y)
+    b = ML.DecisionTreeClassifier().fit(X, y)
+    assert np.allclose(a.predict_proba(X), b.predict_proba(X))
+
+
+@pytest.mark.parametrize("ours_cls, ref_cls", [(E.RandomForestClassifier, ske.RandomForestClassifier),
+                                               (E.ExtraTreesClassifier, ske.ExtraTreesClassifier)])
+def test_forests_behave_like_sklearn(ours_cls, ref_cls):
+    Xtr, Xte, ytr, yte = _forest_data()
+    ours = ours_cls(100, random_state=0).fit(Xtr, ytr)
+    ref = ref_cls(100, random_state=0).fit(Xtr, ytr)
+    single = ML.DecisionTreeClassifier().fit(Xtr, ytr).score(Xte, yte)
+    assert ours.score(Xte, yte) > single + 0.03                     # clearly beats one tree
+    assert abs(ours.score(Xte, yte) - ref.score(Xte, yte)) < 0.04
+    assert np.corrcoef(ours.feature_importances_, ref.feature_importances_)[0, 1] > 0.8
+    assert np.allclose(ours.predict_proba(Xte).sum(1), 1)
+    # every tree made its own random choices
+    preds = np.array([t.predict(Xte) for t in ours.estimators_[:5]])
+    assert len({p.tobytes() for p in preds}) > 1
+
+
+def test_forest_oob_and_reproducible():
+    Xtr, Xte, ytr, yte = _forest_data()
+    a = E.RandomForestClassifier(60, oob_score=True, random_state=3).fit(Xtr, ytr)
+    b = ske.RandomForestClassifier(60, oob_score=True, random_state=3).fit(Xtr, ytr)
+    assert abs(a.oob_score_ - b.oob_score_) < 0.05
+    again = E.RandomForestClassifier(60, oob_score=True, random_state=3).fit(Xtr, ytr)
+    assert np.array_equal(a.predict_proba(Xte), again.predict_proba(Xte))
+
+
+# ---------------------------------------------------------------- confidence cascade
+class _Counting:
+    """Wraps a model and counts how many rows each predict_proba call receives."""
+
+    def __init__(self, model):
+        self.model, self.seen = model, []
+
+    def fit(self, X, y):
+        self.model.fit(X, y)
+        self.classes_ = self.model.classes_
+        return self
+
+    def predict_proba(self, X):
+        self.seen.append(len(X))
+        return self.model.predict_proba(X)
+
+    def predict(self, X):
+        return self.model.predict(X)
+
+
+def test_confidence_cascade_thresholds():
+    Xtr, Xte, ytr, yte = _forest_data()
+    stages = [("nb", ML.GaussianNB()), ("knn", ML.KNeighborsClassifier(15)),
+              ("tree", ML.DecisionTreeClassifier(max_depth=5))]
+    # threshold 0: the first stage answers everything
+    c0 = E.ConfidenceCascadeClassifier(stages, threshold=0.0).fit(Xtr, ytr)
+    assert np.all(c0.exit_stage(Xte) == 0)
+    assert np.array_equal(c0.predict(Xte), ML.GaussianNB().fit(Xtr, ytr).predict(Xte))
+    # threshold above 1: nobody is ever sure enough -> the last stage answers everything
+    c1 = E.ConfidenceCascadeClassifier(stages, threshold=1.01).fit(Xtr, ytr)
+    assert np.all(c1.exit_stage(Xte) == 2)
+    assert np.array_equal(c1.predict(Xte), ML.DecisionTreeClassifier(max_depth=5).fit(Xtr, ytr).predict(Xte))
+
+
+def test_confidence_cascade_only_passes_on_unsure_rows():
+    Xtr, Xte, ytr, yte = _forest_data()
+    c = E.ConfidenceCascadeClassifier([("nb", ML.GaussianNB()),
+                                       ("knn", _Counting(ML.KNeighborsClassifier(15)))],
+                                      threshold=0.9).fit(Xtr, ytr)
+    p_nb = c.stages_[0].predict_proba(Xte)
+    c.stages_[1].seen.clear()
+    proba = c.predict_proba(Xte)
+    unsure = p_nb.max(1) < 0.9
+    assert c.stages_[1].seen == [unsure.sum()]                      # stage 2 saw only those rows
+    assert np.allclose(proba[~unsure], p_nb[~unsure])
+    rep = c.report(Xte, yte)
+    assert sum(r["rows"] for r in rep) == len(yte)
+    assert np.isclose(c.mean_models_evaluated_, 1 + unsure.mean())
+
+
+def test_confidence_cascade_train_on_rejected():
+    Xtr, Xte, ytr, yte = _forest_data()
+    stages = [("nb", ML.GaussianNB()), ("tree", ML.DecisionTreeClassifier(max_depth=4))]
+    c = E.ConfidenceCascadeClassifier(stages, threshold=0.95, train_on="rejected").fit(Xtr, ytr)
+    nb = ML.GaussianNB().fit(Xtr, ytr)
+    assert c.n_train_rows_[0] == len(ytr)
+    assert c.n_train_rows_[1] == int(np.sum(nb.predict_proba(Xtr).max(1) < 0.95)) < len(ytr)
+
+
+# ---------------------------------------------------------------- cascade generalization
+def test_cascade_generalization_two_levels_equals_stacking_with_passthrough():
+    # level 2 sees [x, out-of-fold P1] — exactly sklearn's stacking with ONE base model and passthrough
+    X, y = _clf(3)
+    folds = list(StratifiedKFold(4, shuffle=True, random_state=0).split(X, y))
+    ours = E.CascadeGeneralizationClassifier([("nb", GaussianNB()),
+                                              ("lr", LogisticRegression(max_iter=5000))], cv=folds).fit(X, y)
+    ref = ske.StackingClassifier([("nb", GaussianNB())], LogisticRegression(max_iter=5000),
+                                 cv=folds, passthrough=True).fit(X, y)
+    assert np.allclose(ours.predict_proba(X), ref.predict_proba(X), atol=1e-4)
+
+
+def test_cascade_generalization_inputs_grow_level_by_level():
+    X, y = _clf(3)                                                  # 6 features, 3 classes
+    cg = E.CascadeGeneralizationClassifier([("nb", ML.GaussianNB()), ("knn", ML.KNeighborsClassifier()),
+                                            ("tree", ML.DecisionTreeClassifier(max_depth=3))]).fit(X, y)
+    assert [Z.shape[1] for Z in cg._inputs(X)] == [6, 9, 12]
+    assert len(cg.level_scores(X, y)) == 3
+    # cv=None (the original paper): level 2 is trained on level 1's in-sample probabilities
+    orig = E.CascadeGeneralizationClassifier([("nb", ML.GaussianNB()), ("lr", ML.LogisticRegression(lr=0.5))],
+                                             cv=None).fit(X, y)
+    nb = ML.GaussianNB().fit(X, y)
+    manual = ML.LogisticRegression(lr=0.5).fit(np.hstack([X, nb.predict_proba(X)]), y)
+    assert np.allclose(orig.predict_proba(X), manual.predict_proba(np.hstack([X, nb.predict_proba(X)])))
+
+
+# ---------------------------------------------------------------- cascade forest
+def test_cascade_forest():
+    Xtr, Xte, ytr, yte = _forest_data()
+    cf = E.CascadeForestClassifier(n_forests=2, n_estimators=20, max_layers=4, random_state=0).fit(Xtr, ytr)
+    assert 1 <= cf.n_layers_ <= 4
+    assert len(cf.layer_scores_) in (cf.n_layers_, cf.n_layers_ + 1)  # +1: the level that stopped it
+    kept = cf.layer_scores_[:cf.n_layers_]
+    assert all(b > a for a, b in zip(kept, kept[1:]))                # every kept level improved
+    assert np.allclose(cf.predict_proba(Xte).sum(1), 1)
+    assert len(cf.staged_score(Xte, yte)) == cf.n_layers_
+    assert cf.score(Xte, yte) > ML.DecisionTreeClassifier().fit(Xtr, ytr).score(Xte, yte)
+    again = E.CascadeForestClassifier(n_forests=2, n_estimators=20, max_layers=4, random_state=0).fit(Xtr, ytr)
+    assert np.array_equal(cf.predict_proba(Xte), again.predict_proba(Xte))
